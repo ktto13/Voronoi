@@ -4,22 +4,35 @@ use sdl2::keyboard::Keycode;
 use sdl2::pixels::Color;
 use sdl2::rect::Rect;
 use sdl2::ttf::Font;
+use wgpu::util::DeviceExt;
+use wgpu::SurfaceTargetUnsafe;
 use std::time::{Instant};
 use rand::Rng;
 
 const WIDTH: usize = 800;
 const HEIGHT: usize = 600;
-const NUM_SEEDS: usize = 100;
+const NUM_SEEDS: usize = 500;
 const SEED_SIZE: i32 = 3;
 const STEP: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Seed {
-    x: f64,
-    y: f64,
-    vx: f64,
-    vy: f64, 
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32, 
     color: Color,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuSeed {
+    x: f32,
+    y: f32,
+    _pad0: f32,
+    _pad1: f32,
+    color: [f32; 4],
+
 }
 
 fn main() -> Result<(), String> {
@@ -28,23 +41,16 @@ fn main() -> Result<(), String> {
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
     let ttf_context = sdl2::ttf::init().map_err(|e| e.to_string())?;
-
+    
     let window = video_subsystem
         .window("My SDL Window", window_width, window_height)
         .position_centered()
+        .metal_view()
         .resizable()
         .build()
         .map_err(|e| e.to_string())?;
 
     let mut event_pump = sdl_context.event_pump()?;
-    let mut canvas = window.into_canvas().present_vsync().build().map_err(|e| e.to_string())?;
-
-    let texture_creator = canvas.texture_creator();
-    let mut voronoi_texture = texture_creator
-        .create_texture_streaming(sdl2::pixels::PixelFormatEnum::RGB24, window_width, window_height)
-        .map_err(|e| e.to_string())?;
-
-    let font: Font = ttf_context.load_font("src/assets/Helvetica.ttc", 24)?;
 
     let mut rng = rand::thread_rng();
 
@@ -53,8 +59,8 @@ fn main() -> Result<(), String> {
 
     let mut seeds: Vec<Seed> = (0..NUM_SEEDS)
         .map(|_| Seed {
-            x: rng.gen_range(0.0..window_width as f64),
-            y: rng.gen_range(0.0..window_height as f64),
+            x: rng.gen_range(0.0..window_width as f32),
+            y: rng.gen_range(0.0..window_height as f32),
             vx: rng.gen_range(-1.5..1.5),
             vy: rng.gen_range(-1.5..1.5),
             color: hsl_to_rgb(
@@ -65,11 +71,130 @@ fn main() -> Result<(), String> {
         })
         .collect();
 
-    let mut last_frame = Instant::now();
-    let mut fps = 0.0;
-    let mut last_fps_rounded = 0;
-    let mut fps_texture_opt: Option<sdl2::render::Texture> = None;
-    
+    let mut gpu_seeds: Vec<GpuSeed> = seeds
+        .iter()
+        .map(|seed| GpuSeed {
+            x: seed.x as f32,
+            y: seed.y as f32,
+            color: [
+                seed.color.r as f32 / 255.0,
+                seed.color.g as f32 / 255.0,
+                seed.color.b as f32 / 255.0,
+                1.0,
+            ],
+            _pad0: 0.0,
+            _pad1: 0.0,
+        })
+        .collect();
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        ..Default::default()
+    });
+
+    let surface = unsafe {instance.create_surface_unsafe(
+        SurfaceTargetUnsafe::from_window(&window).unwrap()
+    )}.expect("Failed to create surface");
+
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: Some(&surface),
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+    })).expect("No suitable GPU adapters found");
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: None,
+                ..Default::default()
+            },
+            None,
+    )).unwrap();
+
+    let size = window.drawable_size();
+    let surface_format = surface.get_capabilities(&adapter).formats[0];
+    surface.configure(
+        &device,
+        &wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: size.0,
+            height: size.1,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        },
+    );
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Voronoi Shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+    });
+
+    let seed_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Seed Buffer"),
+        contents: bytemuck::cast_slice(&gpu_seeds),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Bind Group Layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {read_only: true},
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Bind Group"),
+        layout: &bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: seed_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Pipeline Layout"),
+        bind_group_layouts: &[&bind_group_layout],
+        push_constant_ranges: &[],
+    });
+
+    let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Render Pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[],
+            compilation_options: Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default()
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    });
+
     'running: loop {
         for event in event_pump.poll_iter() {
             match event {
@@ -82,11 +207,22 @@ fn main() -> Result<(), String> {
                     win_event: sdl2::event::WindowEvent::Resized(w, h),
                     ..
                 } => {
-                    voronoi_texture = texture_creator
-                        .create_texture_streaming(sdl2::pixels::PixelFormatEnum::RGB24, w as u32, h as u32)
-                        .map_err(|e| e.to_string())?;
-                    window_width = w as u32;
-                    window_height = h as u32;
+                    let size = window.drawable_size();
+                    surface.configure(
+                        &device,
+                        &wgpu::SurfaceConfiguration {
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            format: surface_format,
+                            width: size.0,
+                            height: size.1,
+                            present_mode: wgpu::PresentMode::Fifo,
+                            desired_maximum_frame_latency: 1,
+                            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                            view_formats: vec![],
+                        },
+                    );
+                   window_width = w as u32;
+                   window_height = h as u32;
                 },
                 _ => {}
             }
@@ -97,102 +233,84 @@ fn main() -> Result<(), String> {
             seed.x += seed.vx;
             seed.y += seed.vy;
 
-            if seed.x < 0.0 || seed.x >= window_width as f64 {
+            if seed.x < 0.0 || seed.x >= window_width as f32 {
                 seed.vx = -seed.vx;
-                seed.x = seed.x.clamp(0.0, (window_width - 1) as f64);
+                seed.x = seed.x.clamp(0.0, (window_width - 1) as f32);
             }
-            if seed.y < 0.0 || seed.y >= window_height as f64 {
+            if seed.y < 0.0 || seed.y >= window_height as f32 {
                 seed.vy = -seed.vy;
-                seed.y = seed.y.clamp(0.0, (window_height - 1) as f64);
+                seed.y = seed.y.clamp(0.0, (window_height - 1) as f32);
             }
         }
+        let mut count = 0;
+        for (seed, gpu_seed) in seeds.iter().zip(gpu_seeds.iter_mut()) {
+            gpu_seed.x = seed.x as f32;
+            gpu_seed.y = seed.y as f32;
+            gpu_seed.x = gpu_seed.x.clamp(0.0, window_width as f32);
+            gpu_seed.y = gpu_seed.y.clamp(0.0, window_height as f32);
+            gpu_seed.color = [
+                seed.color.r as f32 / 255.0,
+                seed.color.g as f32 / 255.0,
+                seed.color.b as f32 / 255.0,
+                1.0,
+            ];
 
-        // Update the texture (write pixels)
-        voronoi_texture.with_lock(None, |buffer: &mut [u8], pitch: usize| {
-            let render_width = window_width as usize;
-
-            buffer.par_chunks_mut(pitch * STEP)
-                .enumerate()
-                .for_each(|(y_step, row_block)| {
-                    let y = y_step * STEP;
-
-                    for x in (0..render_width).step_by(STEP) {
-                        let mut nearest_color = Color::RGB(0,0,0);
-                        let mut min_dist = f32::MAX;
-    
-                        for seed in &seeds {
-                            let dx = x as f32 - seed.x as f32;
-                            let dy = y as f32 - seed.y as f32;
-                            let dist = dx*dx + dy*dy;
-                            if dist < min_dist {
-                                min_dist = dist;
-                                nearest_color = seed.color;
-                            }
-                        }
-    
-                        for dy in 0..STEP {
-                            let row_index = dy * pitch;
-                            if row_index >= row_block.len() { break; }
-
-                            for dx in 0..STEP {
-                                let offset = row_index + (x + dx) * 3;
-                                if offset + 2 < row_block.len() {
-                                    row_block[offset] = nearest_color.r;
-                                    row_block[offset + 1] = nearest_color.g;
-                                    row_block[offset + 2] = nearest_color.b;
-                                }
-                            }
-                        }
-                    }
-
-                });
-        })?;
-
-        //compute fps
-        let now = Instant::now();
-        let delta = now - last_frame;
-        last_frame = now;
-        fps = 1.0 / delta.as_secs_f64();
-        let fps_rounded = fps.round() as i32;
-
-        // update FPS texture only when the value has changed
-        if fps_rounded != last_fps_rounded {
-            last_fps_rounded = fps_rounded;
-            let fps_text = format!("FPS: {:.1}", fps);
-            let surface = font.render(&fps_text).blended(Color::WHITE).map_err(|e| e.to_string())?;
-            fps_texture_opt = Some(texture_creator.create_texture_from_surface(&surface).map_err(|e| e.to_string())?);
+            count = count + 1;
         }
+        count = 0;
 
-        //Render Frame
-        canvas.clear();
-        canvas.copy(&voronoi_texture, None, Some(Rect::new(0,0, window_width, window_height)))?;
+        queue.write_buffer(&seed_buffer, 0, bytemuck::cast_slice(&gpu_seeds));
         
-        // Optional: draw seeds as black dots on top
-        canvas.set_draw_color(Color::BLACK);
-        for seed in &seeds {
-            let rect = Rect::new(
-                (seed.x as i32) - SEED_SIZE / 2,
-                (seed.y as i32) - SEED_SIZE / 2,
-                SEED_SIZE as u32,
-                SEED_SIZE as u32,
-            );
-            canvas.fill_rect(rect)?;
+        let frame = match surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(_) => {
+                let size = window.drawable_size();
+                surface.configure(
+                    &device,
+                    &wgpu::SurfaceConfiguration {
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        format: surface_format,
+                        width: size.0,
+                        height: size.1,
+                        present_mode: wgpu::PresentMode::Fifo,
+                        desired_maximum_frame_latency: 1,
+                        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                        view_formats: vec![],
+                    },
+                );
+                surface.get_current_texture().unwrap()
+            }
+        };
+
+        let view = frame.texture.create_view(&Default::default());
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Main Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            rpass.set_pipeline(&render_pipeline);
+            rpass.set_bind_group(0, &bind_group, &[]);
+            rpass.draw(0..3, 0..1);
         }
 
+        // Submit and present
+        queue.submit(Some(encoder.finish()));
+        frame.present();
 
-        //Render fps text
-        if let Some(ref fps_texture) = fps_texture_opt {
-            let query = fps_texture.query();
-            let target = Rect::new(
-                window_width as i32 - query.width as i32 - 10,
-                10,
-                query.width,
-                query.height,
-            );
-            canvas.copy(fps_texture, None, Some(target))?;
-        }
-
-        canvas.present();
     }
 
     Ok(())
@@ -217,6 +335,9 @@ fn hsl_to_rgb(h: f64, s: f64, l: f64) -> Color {
     let r = ((r1 + m) * 255.0).round() as u8;
     let g = ((g1 + m) * 255.0).round() as u8;
     let b = ((b1 + m) * 255.0).round() as u8;
+
+    let color_tuple = Color::RGB(r, g, b).rgb();
+//    println!("Color::RGB: {:?}", color_tuple);
 
     Color::RGB(r, g, b)
 }
